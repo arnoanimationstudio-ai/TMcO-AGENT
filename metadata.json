@@ -1,0 +1,6 @@
+{
+  "name": "TMCO | Smart Logistics & Fleet Command Center",
+  "description": "Enterprise OS-inspired Smart Logistics, Fleet Telemetry, Route Intelligence, and Dispatch Command Center for TMCO (Fakher Holding).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
