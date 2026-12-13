@@ -194,11 +194,11 @@ export interface SupportTicket {
   messages: TicketMessage[];
 }
 
-export type CloudflareConnectionMode = 'worker_proxy' | 'direct_api';
+export type CloudflareConnectionMode = 'rest_api' | 'worker_proxy';
 
 export type CloudflareFreeModel =
-  | '@cf/meta/llama-3.3-70b-instruct-fp8-fast'
   | '@cf/meta/llama-3.1-8b-instruct'
+  | '@cf/meta/llama-3.3-70b-instruct-fp8-fast'
   | '@cf/google/gemma-3-12b-it'
   | '@cf/mistral/mistral-7b-instruct-v0.1';
 
@@ -209,10 +209,13 @@ export interface WorkerMonthlyUsage {
 }
 
 export interface CloudflareConfig {
-  // Worker endpoint architecture (strictly zero client-side Cloudflare secrets or account IDs)
+  connectionMode: CloudflareConnectionMode;
+  accountId: string;
+  apiToken: string;
   workerBaseUrl: string;
   bearerToken?: string;
   selectedModel: string;
+  corsProxyPrefix?: string;
   monthlyUsage: WorkerMonthlyUsage;
   quotaReached: boolean;
 }
@@ -221,8 +224,9 @@ export interface AiChatMessage {
   id: string;
   role: 'user' | 'assistant';
   timestamp: string;
-  content: string;
   source: 'cloudflare';
+  mode?: CloudflareConnectionMode;
+  content: string;
   requestId?: string;
   clientRttMs?: number;
   totalWorkerMs?: number | null;

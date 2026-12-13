@@ -2,6 +2,8 @@ import React, { useEffect, useState, useCallback } from 'react';
 import {
   Activity,
   AlertCircle,
+  AlertTriangle,
+  ArrowRightLeft,
   Bot,
   Check,
   ChevronDown,
@@ -11,11 +13,13 @@ import {
   Cpu,
   Database,
   Download,
+  ExternalLink,
   Gauge,
   Play,
   RotateCcw,
   Send,
   Settings2,
+  ShieldAlert,
   Trash2,
   X,
   Zap,
@@ -24,6 +28,7 @@ import { getT } from '../../i18n/translations';
 import {
   AiChatMessage,
   CloudflareConfig,
+  CloudflareConnectionMode,
   Corridor,
   Driver,
   Language,
@@ -36,22 +41,38 @@ import {
 } from '../../types/logistics';
 import { serializeTelemetrySystemPrompt } from '../../utils/aiReportEngine';
 import {
+  DEFAULT_CONNECTION_MODE,
+  DEFAULT_SELECTED_MODEL,
   DEFAULT_WORKER_BASE_URL,
+  CURATED_CLOUDFLARE_MODELS,
   WorkerChatMessage,
   RequestLogEntry,
+  getCfConnectionMode,
+  setCfConnectionMode,
+  getCfAccountId,
+  setCfAccountId,
+  getCfApiToken,
+  setCfApiToken,
   getWorkerBaseUrl,
   setWorkerBaseUrl,
   getWorkerBearerToken,
   setWorkerBearerToken,
+  getCfSelectedModel,
+  setCfSelectedModel,
+  getCfCorsProxyPrefix,
+  setCfCorsProxyPrefix,
+  cleanBearerToken,
+  cleanAccountId,
+  cleanUrl,
   getRequestLogs,
   clearRequestLogs,
   exportRequestLogsJson,
   callWorkerPing,
   callWorkerModels,
-  callWorkerChat,
-  runSequentialDelayTest,
+  sendCloudflareChat,
+  runRealDelayTest,
   DelayTestResult,
-  WorkerHttpError,
+  CloudflareApiError,
 } from '../../services/cloudflareWorkerApi';
 
 interface AiAssistantWindowProps {
@@ -83,17 +104,22 @@ export const AiAssistantWindow: React.FC<AiAssistantWindowProps> = ({
   const [settingsOpen, setSettingsOpen] = useState(false);
 
   // Settings inputs strictly bound to localStorage keys:
-  // localStorage["cf_worker_base_url"] & localStorage["cf_worker_bearer_token"]
-  const [inputUrl, setInputUrl] = useState<string>(() => getWorkerBaseUrl());
-  const [inputToken, setInputToken] = useState<string>(() => getWorkerBearerToken());
+  // cf_connection_mode, cf_account_id, cf_api_token, cf_worker_base_url, cf_worker_bearer_token, cf_selected_model, cf_cors_proxy_prefix
+  const [connectionMode, setMode] = useState<CloudflareConnectionMode>(() => getCfConnectionMode());
+  const [accountId, setAccId] = useState<string>(() => getCfAccountId());
+  const [apiToken, setToken] = useState<string>(() => getCfApiToken());
+  const [workerBaseUrl, setWorkerUrl] = useState<string>(() => getWorkerBaseUrl());
+  const [workerBearerToken, setWorkerToken] = useState<string>(() => getWorkerBearerToken());
+  const [corsProxyPrefix, setCorsPrefix] = useState<string>(() => getCfCorsProxyPrefix());
 
   // Live models list
-  const [models, setModels] = useState<string[]>([
-    '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
-    '@cf/meta/llama-3.1-8b-instruct',
-    '@cf/google/gemma-3-12b-it',
-    '@cf/mistral/mistral-7b-instruct-v0.1',
-  ]);
+  const [models, setModels] = useState<string[]>(() => {
+    const saved = getCfSelectedModel();
+    if (!CURATED_CLOUDFLARE_MODELS.includes(saved)) {
+      return [saved, ...CURATED_CLOUDFLARE_MODELS];
+    }
+    return CURATED_CLOUDFLARE_MODELS;
+  });
   const [isLoadingModels, setIsLoadingModels] = useState<boolean>(false);
   const [modelsError, setModelsError] = useState<string | null>(null);
 
@@ -120,15 +146,16 @@ export const AiAssistantWindow: React.FC<AiAssistantWindowProps> = ({
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  // Real HTTP error display state
+  // Real HTTP error display state (never synthesized text)
   const [activeError, setActiveError] = useState<{
     message: string;
-    status: number | 'NETWORK_ERROR';
+    status: number | 'NETWORK_ERROR' | 'CORS_OR_NETWORK_ERROR';
     url?: string;
     rawResponse?: string;
+    isCorsError?: boolean;
   } | null>(null);
 
-  // Monthly Usage tracking
+  // Monthly Usage tracking (for worker_proxy)
   const currentMonth = new Date().toISOString().slice(0, 7);
   const monthlyUsage: WorkerMonthlyUsage = config.monthlyUsage || {
     used: 0,
@@ -142,95 +169,116 @@ export const AiAssistantWindow: React.FC<AiAssistantWindowProps> = ({
     setLogs(getRequestLogs());
   }, []);
 
-  // Live fetch models on component mount
-  const loadLiveModels = useCallback(
-    async (targetUrl?: string, token?: string) => {
-      setIsLoadingModels(true);
-      setModelsError(null);
-      const url = targetUrl || getWorkerBaseUrl();
-      const tok = token !== undefined ? token : getWorkerBearerToken();
+  // Fetch models if in worker_proxy mode
+  const loadLiveModels = useCallback(async () => {
+    if (connectionMode !== 'worker_proxy') return;
 
-      try {
-        const res = await callWorkerModels(url, tok);
-        if (res.models && res.models.length > 0) {
-          setModels(res.models);
-          if (!config.selectedModel || !res.models.includes(config.selectedModel)) {
-            onUpdateConfig({
-              ...config,
-              selectedModel: res.models[0],
-            });
-          }
+    setIsLoadingModels(true);
+    setModelsError(null);
+    try {
+      const res = await callWorkerModels(workerBaseUrl, workerBearerToken);
+      if (res.models && res.models.length > 0) {
+        setModels(res.models);
+        if (!res.models.includes(config.selectedModel)) {
+          const nextModel = res.models[0];
+          setCfSelectedModel(nextModel);
+          onUpdateConfig({
+            ...config,
+            selectedModel: nextModel,
+          });
         }
-        refreshLogs();
-      } catch (err) {
-        refreshLogs();
-        const msg = err instanceof Error ? err.message : 'Failed to fetch models';
-        setModelsError(msg);
-      } finally {
-        setIsLoadingModels(false);
       }
-    },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [config.selectedModel]
-  );
+      refreshLogs();
+    } catch (err) {
+      refreshLogs();
+      const msg = err instanceof Error ? err.message : 'Failed to fetch models from worker';
+      setModelsError(msg);
+    } finally {
+      setIsLoadingModels(false);
+    }
+  }, [connectionMode, workerBaseUrl, workerBearerToken, config, onUpdateConfig, refreshLogs]);
 
   useEffect(() => {
-    loadLiveModels();
+    if (connectionMode === 'worker_proxy') {
+      loadLiveModels();
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [connectionMode]);
 
-  // Save & Connect: persists to localStorage and immediately executes GET /api/ping & GET /api/models
-  const handleSaveAndConnect = async (e?: React.FormEvent) => {
+  // Save & Test Connection: persists all values to localStorage and runs live test
+  const handleSaveAndTest = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     setIsConnecting(true);
     setConnectionStatus(null);
     setActiveError(null);
 
-    const savedUrl = setWorkerBaseUrl(inputUrl);
-    setWorkerBearerToken(inputToken);
+    // 1. Persist to localStorage
+    const savedMode = setCfConnectionMode(connectionMode);
+    const savedAccId = setCfAccountId(accountId);
+    const savedApiToken = setCfApiToken(apiToken);
+    const savedWorkerUrl = setWorkerBaseUrl(workerBaseUrl);
+    const savedWorkerToken = setWorkerBearerToken(workerBearerToken);
+    const savedCorsPrefix = setCfCorsProxyPrefix(corsProxyPrefix);
+    const activeModel = getCfSelectedModel();
 
     onUpdateConfig({
       ...config,
-      workerBaseUrl: savedUrl,
-      bearerToken: inputToken.trim(),
+      connectionMode: savedMode,
+      accountId: savedAccId,
+      apiToken: savedApiToken,
+      workerBaseUrl: savedWorkerUrl,
+      bearerToken: savedWorkerToken,
+      corsProxyPrefix: savedCorsPrefix,
+      selectedModel: activeModel,
     });
 
     try {
-      // 1. GET ${baseUrl}/api/ping
-      const pingRes = await callWorkerPing(savedUrl, inputToken.trim());
+      if (savedMode === 'rest_api') {
+        // Probe direct REST API with minimal prompt
+        const probeRes = await runRealDelayTest({
+          mode: 'rest_api',
+          accountId: savedAccId,
+          apiToken: savedApiToken,
+          selectedModel: activeModel,
+          corsProxyPrefix: savedCorsPrefix,
+        });
 
-      // 2. GET ${baseUrl}/api/models
-      const modelsRes = await callWorkerModels(savedUrl, inputToken.trim());
-      if (modelsRes.models && modelsRes.models.length > 0) {
-        setModels(modelsRes.models);
-        if (!config.selectedModel || !modelsRes.models.includes(config.selectedModel)) {
-          onUpdateConfig({
-            ...config,
-            workerBaseUrl: savedUrl,
-            bearerToken: inputToken.trim(),
-            selectedModel: modelsRes.models[0],
-          });
+        refreshLogs();
+        setConnectionStatus({
+          success: true,
+          message:
+            lang === 'fa'
+              ? `اتصال مستقیم به Cloudflare REST API با موفقیت برقرار شد`
+              : `Direct connection to Cloudflare REST API verified`,
+          clientRttMs: probeRes.chat.clientRttMs,
+        });
+      } else {
+        // Mode: worker_proxy
+        const pingRes = await callWorkerPing(savedWorkerUrl, savedWorkerToken);
+        const modelsRes = await callWorkerModels(savedWorkerUrl, savedWorkerToken);
+        if (modelsRes.models && modelsRes.models.length > 0) {
+          setModels(modelsRes.models);
         }
-      }
-      setModelsError(null);
-      refreshLogs();
+        refreshLogs();
 
-      setConnectionStatus({
-        success: true,
-        message:
-          lang === 'fa'
-            ? `اتصال زنده به ورکر برقرار شد (${modelsRes.models.length} مدل فعال)`
-            : `Live connection established (${modelsRes.models.length} models available)`,
-        clientRttMs: pingRes.clientRttMs,
-        colo: pingRes.data.timing?.colo || pingRes.data.colo,
-        totalWorkerMs: pingRes.data.timing?.totalWorkerMs,
-      });
+        setConnectionStatus({
+          success: true,
+          message:
+            lang === 'fa'
+              ? `اتصال به ورکر کلودفلر برقرار شد (${modelsRes.models.length} مدل فعال)`
+              : `Connection to Cloudflare Worker verified (${modelsRes.models.length} models)`,
+          clientRttMs: pingRes.clientRttMs,
+          colo: pingRes.data.timing?.colo || pingRes.data.colo,
+          totalWorkerMs: pingRes.data.timing?.totalWorkerMs,
+        });
+      }
     } catch (err) {
       refreshLogs();
-      const status = err instanceof WorkerHttpError ? err.status : 'NETWORK_ERROR';
-      const raw = err instanceof WorkerHttpError ? err.rawResponse : undefined;
-      const url = err instanceof WorkerHttpError ? err.url : savedUrl;
-      const msg = err instanceof Error ? err.message : 'Connection failed';
+      const status = err instanceof CloudflareApiError ? err.status : 'NETWORK_ERROR';
+      const raw = err instanceof CloudflareApiError ? err.rawResponse : undefined;
+      const url = err instanceof CloudflareApiError ? err.url : undefined;
+      const isCors = err instanceof CloudflareApiError ? Boolean(err.isCorsError) : false;
+      const msg = err instanceof Error ? err.message : 'Connection test failed';
 
       setConnectionStatus({
         success: false,
@@ -242,45 +290,52 @@ export const AiAssistantWindow: React.FC<AiAssistantWindowProps> = ({
         status,
         url,
         rawResponse: raw,
+        isCorsError: isCors,
       });
     } finally {
       setIsConnecting(false);
     }
   };
 
-  // Run Sequential Delay Test: 1. ping -> 2. models -> 3. chat latency probe
+  // Run Real Delay Test
   const handleRunDelayTest = async () => {
     setIsDelayTesting(true);
     setDelayTestSummary(null);
     setActiveError(null);
 
     try {
-      const result = await runSequentialDelayTest({
-        baseUrl: getWorkerBaseUrl(),
-        selectedModel: config.selectedModel || models[0],
-        token: getWorkerBearerToken(),
+      const result = await runRealDelayTest({
+        mode: connectionMode,
+        accountId,
+        apiToken,
+        workerBaseUrl,
+        workerBearerToken,
+        selectedModel: config.selectedModel || models[0] || DEFAULT_SELECTED_MODEL,
+        corsProxyPrefix,
       });
       setDelayTestSummary(result);
       refreshLogs();
     } catch (err) {
       refreshLogs();
-      const status = err instanceof WorkerHttpError ? err.status : 'NETWORK_ERROR';
-      const raw = err instanceof WorkerHttpError ? err.rawResponse : undefined;
-      const url = err instanceof WorkerHttpError ? err.url : undefined;
-      const msg = err instanceof Error ? err.message : 'Delay test execution failed';
+      const status = err instanceof CloudflareApiError ? err.status : 'NETWORK_ERROR';
+      const raw = err instanceof CloudflareApiError ? err.rawResponse : undefined;
+      const url = err instanceof CloudflareApiError ? err.url : undefined;
+      const isCors = err instanceof CloudflareApiError ? Boolean(err.isCorsError) : false;
+      const msg = err instanceof Error ? err.message : 'Delay test failed';
 
       setActiveError({
         message: msg,
         status,
         url,
         rawResponse: raw,
+        isCorsError: isCors,
       });
     } finally {
       setIsDelayTesting(false);
     }
   };
 
-  // Chat Execution: Real POST ${baseUrl}/api/chat with live telemetry context
+  // Run Prompt Execution (Real HTTP Fetch, Zero Mock)
   const runPrompt = async (promptText: string) => {
     const trimmed = promptText.trim();
     if (!trimmed || isGenerating) return;
@@ -304,7 +359,7 @@ export const AiAssistantWindow: React.FC<AiAssistantWindowProps> = ({
     // Serialize live TMCO telemetry into the system message
     const systemPrompt = serializeTelemetrySystemPrompt(liveCtx, lang, config.selectedModel);
 
-    // Build messages history payload for POST /api/chat
+    // Build messages history payload
     const apiMessages: WorkerChatMessage[] = [
       { role: 'system', content: systemPrompt },
       ...messages.map((m) => ({
@@ -315,28 +370,26 @@ export const AiAssistantWindow: React.FC<AiAssistantWindowProps> = ({
     ];
 
     try {
-      // Real network call via fetch() (Zero Mock)
-      const res = await callWorkerChat({
-        baseUrl: getWorkerBaseUrl(),
-        model: config.selectedModel || models[0],
+      // Unified real call to active mode (Mode A or Mode B)
+      const res = await sendCloudflareChat({
+        mode: connectionMode,
+        model: config.selectedModel || models[0] || DEFAULT_SELECTED_MODEL,
         messages: apiMessages,
+        accountId,
+        apiToken,
+        workerBaseUrl,
+        workerBearerToken,
+        corsProxyPrefix,
         userId: 'arnoanimationstudio@gmail.com',
-        token: getWorkerBearerToken(),
       });
 
       refreshLogs();
 
-      // Read reply, requestId, usage, and timing
-      const replyText = res.data.reply;
-      const requestId = res.data.requestId;
-      const usage = res.data.usage;
-      const timing = res.data.timing;
-
-      if (usage) {
+      if (res.usage) {
         onUpdateConfig({
           ...config,
-          monthlyUsage: usage,
-          quotaReached: usage.used >= usage.limit,
+          monthlyUsage: res.usage,
+          quotaReached: res.usage.used >= res.usage.limit,
         });
       }
 
@@ -345,6 +398,7 @@ export const AiAssistantWindow: React.FC<AiAssistantWindowProps> = ({
         role: 'user',
         timestamp: timeLabel,
         source: 'cloudflare',
+        mode: res.mode,
         content: trimmed,
       };
 
@@ -353,12 +407,13 @@ export const AiAssistantWindow: React.FC<AiAssistantWindowProps> = ({
         role: 'assistant',
         timestamp: timeLabel,
         source: 'cloudflare',
-        content: replyText,
-        requestId,
+        mode: res.mode,
+        content: res.reply,
+        requestId: res.requestId,
         clientRttMs: res.clientRttMs,
-        totalWorkerMs: timing?.totalWorkerMs,
-        upstreamMs: timing?.upstreamMs,
-        colo: timing?.colo,
+        totalWorkerMs: res.timing?.totalWorkerMs,
+        upstreamMs: res.timing?.upstreamMs,
+        colo: res.timing?.colo,
       };
 
       setMessages((prev) => [...prev, userMsg, assistantMsg]);
@@ -366,16 +421,22 @@ export const AiAssistantWindow: React.FC<AiAssistantWindowProps> = ({
       setInputText('');
     } catch (err) {
       refreshLogs();
-      const status = err instanceof WorkerHttpError ? err.status : 'NETWORK_ERROR';
-      const raw = err instanceof WorkerHttpError ? err.rawResponse : undefined;
-      const url = err instanceof WorkerHttpError ? err.url : undefined;
-      const msg = err instanceof Error ? err.message : 'Unknown network error';
+      const status = err instanceof CloudflareApiError ? err.status : 'NETWORK_ERROR';
+      const raw = err instanceof CloudflareApiError ? err.rawResponse : undefined;
+      const url = err instanceof CloudflareApiError ? err.url : undefined;
+      const isCors = err instanceof CloudflareApiError ? Boolean(err.isCorsError) : false;
+      const msg = err instanceof Error ? err.message : 'Unknown network failure';
 
       if (status === 429) {
         onUpdateConfig({
           ...config,
           quotaReached: true,
         });
+      }
+
+      // Populate input with draft prompt if it was empty (e.g. from quick prompt chip)
+      if (!inputText.trim()) {
+        setInputText(trimmed);
       }
 
       // Display real HTTP status, URL, and raw response snippet.
@@ -385,6 +446,7 @@ export const AiAssistantWindow: React.FC<AiAssistantWindowProps> = ({
         status,
         url,
         rawResponse: raw,
+        isCorsError: isCors,
       });
     } finally {
       setIsGenerating(false);
@@ -415,7 +477,7 @@ export const AiAssistantWindow: React.FC<AiAssistantWindowProps> = ({
       setCopiedId(id);
       window.setTimeout(() => setCopiedId(null), 1800);
     } catch {
-      // Ignore clipboard error in restricted contexts
+      // Ignore
     }
   };
 
@@ -429,6 +491,17 @@ export const AiAssistantWindow: React.FC<AiAssistantWindowProps> = ({
     link.click();
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
+  };
+
+  // Quick switch from REST API mode to Worker Proxy mode
+  const handleQuickSwitchToWorkerProxy = () => {
+    setMode('worker_proxy');
+    setCfConnectionMode('worker_proxy');
+    onUpdateConfig({
+      ...config,
+      connectionMode: 'worker_proxy',
+    });
+    setActiveError(null);
   };
 
   return (
@@ -445,8 +518,21 @@ export const AiAssistantWindow: React.FC<AiAssistantWindowProps> = ({
           </p>
         </div>
 
-        {/* Live Controls: Model Selector, Quota Bar, Run Delay Test & Settings */}
+        {/* Live Controls: Mode Badge, Model Selector, Run Delay Test & Settings */}
         <div className="flex flex-wrap items-center gap-2">
+          {/* Active Mode Indicator Badge */}
+          <div
+            title={`Active Mode: ${connectionMode === 'rest_api' ? 'Direct REST API' : 'Worker Proxy'}`}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200"
+          >
+            <span
+              className={`w-2 h-2 rounded-full ${connectionMode === 'rest_api' ? 'bg-amber-400' : 'bg-cyan-400'}`}
+            />
+            <span className="font-mono-tabular uppercase text-[10px]">
+              {connectionMode === 'rest_api' ? 'REST API' : 'WORKER'}
+            </span>
+          </div>
+
           {/* Active Model Selector */}
           <div className="flex items-center gap-1.5 p-1 rounded-lg bg-slate-100 dark:bg-slate-800/90 border border-slate-200 dark:border-slate-700">
             <Cpu className="w-3.5 h-3.5 text-amber-500 shrink-0 ms-1" />
@@ -458,7 +544,11 @@ export const AiAssistantWindow: React.FC<AiAssistantWindowProps> = ({
             ) : (
               <select
                 value={config.selectedModel}
-                onChange={(e) => onUpdateConfig({ ...config, selectedModel: e.target.value })}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setCfSelectedModel(val);
+                  onUpdateConfig({ ...config, selectedModel: val });
+                }}
                 aria-label={t.aiWindow.modelSelectorLabel}
                 className="bg-transparent text-xs font-semibold text-slate-800 dark:text-amber-300 focus:outline-none cursor-pointer py-0.5 pr-1 max-w-[200px] sm:max-w-[280px] truncate"
               >
@@ -475,52 +565,34 @@ export const AiAssistantWindow: React.FC<AiAssistantWindowProps> = ({
             )}
           </div>
 
-          {/* Model Load Error Retry Badge */}
-          {modelsError && (
-            <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-700 dark:text-rose-300 text-xs">
-              <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-              <span className="truncate max-w-[120px]">{t.aiWindow.modelsError}</span>
-              <button
-                type="button"
-                onClick={() => loadLiveModels()}
-                className="font-bold underline hover:text-rose-900 dark:hover:text-rose-100 cursor-pointer"
-              >
-                {t.aiWindow.retryLoadModels}
-              </button>
+          {/* Monthly Usage Indicator (for worker_proxy) */}
+          {connectionMode === 'worker_proxy' && (
+            <div
+              title={`${t.aiWindow.monthlyUsageLabel}: ${monthlyUsage.used} / ${monthlyUsage.limit} (${monthlyUsage.month})`}
+              className={`flex items-center gap-2 px-2.5 py-1 rounded-lg border transition-colors ${
+                isQuotaReached
+                  ? 'bg-rose-500/10 border-rose-500/40 text-rose-700 dark:text-rose-300'
+                  : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              <div className="flex items-center gap-1 text-[11px] font-semibold">
+                <Zap
+                  className={`w-3.5 h-3.5 ${isQuotaReached ? 'text-rose-500' : 'text-cyan-400'} shrink-0`}
+                />
+                <span className="font-mono-tabular">
+                  {monthlyUsage.used} <span className="text-slate-400 font-normal">/ {monthlyUsage.limit}</span>
+                </span>
+              </div>
+              <div className="w-12 sm:w-16 h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                <div
+                  className={`h-full transition-all duration-300 ${
+                    isQuotaReached ? 'bg-rose-500' : usagePct > 80 ? 'bg-amber-500' : 'bg-cyan-400'
+                  }`}
+                  style={{ width: `${usagePct}%` }}
+                />
+              </div>
             </div>
           )}
-
-          {/* Monthly Usage Indicator */}
-          <div
-            title={`${t.aiWindow.monthlyUsageLabel}: ${monthlyUsage.used} / ${monthlyUsage.limit} (${monthlyUsage.month})`}
-            className={`flex items-center gap-2 px-2.5 py-1 rounded-lg border transition-colors ${
-              isQuotaReached
-                ? 'bg-rose-500/10 border-rose-500/40 text-rose-700 dark:text-rose-300'
-                : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'
-            }`}
-          >
-            <div className="flex items-center gap-1 text-[11px] font-semibold">
-              <Zap
-                className={`w-3.5 h-3.5 ${isQuotaReached ? 'text-rose-500' : 'text-cyan-400'} shrink-0`}
-              />
-              <span className="font-mono-tabular">
-                {monthlyUsage.used} <span className="text-slate-400 font-normal">/ {monthlyUsage.limit}</span>
-              </span>
-            </div>
-            <div className="w-12 sm:w-16 h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
-              <div
-                className={`h-full transition-all duration-300 ${
-                  isQuotaReached ? 'bg-rose-500' : usagePct > 80 ? 'bg-amber-500' : 'bg-cyan-400'
-                }`}
-                style={{ width: `${usagePct}%` }}
-              />
-            </div>
-            {isQuotaReached && (
-              <span className="text-[10px] font-bold text-rose-600 dark:text-rose-400 px-1 py-0.5 rounded bg-rose-500/20">
-                429
-              </span>
-            )}
-          </div>
 
           {/* Run Delay Test Button */}
           <button
@@ -537,7 +609,7 @@ export const AiAssistantWindow: React.FC<AiAssistantWindowProps> = ({
             <span>{isDelayTesting ? t.aiWindow.runningDelayTest : t.aiWindow.runDelayTestBtn}</span>
           </button>
 
-          {/* Settings & Logs Toggle Button */}
+          {/* Connection Settings & Logs Toggle Button */}
           <button
             type="button"
             onClick={() => setSettingsOpen((prev) => !prev)}
@@ -562,46 +634,60 @@ export const AiAssistantWindow: React.FC<AiAssistantWindowProps> = ({
               <Gauge className="w-4 h-4 text-emerald-500" />
               <span>
                 {lang === 'fa'
-                  ? 'تست زنجیره‌ای تأخیر با موفقیت کامل انجام شد'
-                  : 'Sequential Delay Test Completed Successfully'}
+                  ? `تست تأخیر در حالت ${delayTestSummary.mode === 'rest_api' ? 'REST API' : 'Worker Proxy'} با موفقیت انجام شد`
+                  : `Delay Test Completed (${delayTestSummary.mode === 'rest_api' ? 'REST API' : 'Worker Proxy'})`}
               </span>
             </span>
             <span className="font-mono-tabular">
               Total Client RTT: {delayTestSummary.totalClientRttMs}ms
             </span>
           </div>
+
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1 font-mono-tabular text-[11px]">
+            {delayTestSummary.mode === 'worker_proxy' && delayTestSummary.ping && (
+              <div className="p-2 rounded bg-white/60 dark:bg-slate-900/60 border border-emerald-500/20">
+                <div className="text-slate-500 dark:text-slate-400">1. GET /api/ping</div>
+                <div className="font-semibold text-emerald-600 dark:text-emerald-400">
+                  RTT: {delayTestSummary.ping.clientRttMs}ms
+                  {delayTestSummary.ping.totalWorkerMs
+                    ? ` · Worker: ${delayTestSummary.ping.totalWorkerMs}ms`
+                    : ''}
+                </div>
+                <div className="text-[10px] text-slate-400">
+                  Colo: {delayTestSummary.ping.colo || 'N/A'} · Status:{' '}
+                  {delayTestSummary.ping.status}
+                </div>
+              </div>
+            )}
+
+            {delayTestSummary.mode === 'worker_proxy' && delayTestSummary.models && (
+              <div className="p-2 rounded bg-white/60 dark:bg-slate-900/60 border border-emerald-500/20">
+                <div className="text-slate-500 dark:text-slate-400">2. GET /api/models</div>
+                <div className="font-semibold text-emerald-600 dark:text-emerald-400">
+                  RTT: {delayTestSummary.models.clientRttMs}ms
+                </div>
+                <div className="text-[10px] text-slate-400">
+                  Models: {delayTestSummary.models.modelCount} · Status:{' '}
+                  {delayTestSummary.models.status}
+                </div>
+              </div>
+            )}
+
             <div className="p-2 rounded bg-white/60 dark:bg-slate-900/60 border border-emerald-500/20">
-              <div className="text-slate-500 dark:text-slate-400">1. GET /api/ping</div>
+              <div className="text-slate-500 dark:text-slate-400">
+                {delayTestSummary.mode === 'rest_api'
+                  ? 'POST api.cloudflare.com (Probe)'
+                  : '3. POST /api/chat (Probe)'}
+              </div>
               <div className="font-semibold text-emerald-600 dark:text-emerald-400">
-                RTT: {delayTestSummary.ping.clientRttMs}ms
-                {delayTestSummary.ping.totalWorkerMs
-                  ? ` · Worker: ${delayTestSummary.ping.totalWorkerMs}ms`
+                {delayTestSummary.chat.upstreamMs !== undefined &&
+                delayTestSummary.chat.upstreamMs !== null
+                  ? `AI Upstream: ${delayTestSummary.chat.upstreamMs}ms · `
                   : ''}
-              </div>
-              <div className="text-[10px] text-slate-400">
-                Colo: {delayTestSummary.ping.colo || 'N/A'} · Status:{' '}
-                {delayTestSummary.ping.status}
-              </div>
-            </div>
-            <div className="p-2 rounded bg-white/60 dark:bg-slate-900/60 border border-emerald-500/20">
-              <div className="text-slate-500 dark:text-slate-400">2. GET /api/models</div>
-              <div className="font-semibold text-emerald-600 dark:text-emerald-400">
-                RTT: {delayTestSummary.models.clientRttMs}ms
-              </div>
-              <div className="text-[10px] text-slate-400">
-                Models: {delayTestSummary.models.modelCount} · Status:{' '}
-                {delayTestSummary.models.status}
-              </div>
-            </div>
-            <div className="p-2 rounded bg-white/60 dark:bg-slate-900/60 border border-emerald-500/20">
-              <div className="text-slate-500 dark:text-slate-400">3. POST /api/chat (Probe)</div>
-              <div className="font-semibold text-emerald-600 dark:text-emerald-400">
-                AI Upstream: {delayTestSummary.chat.upstreamMs ?? 'N/A'}ms · RTT:{' '}
-                {delayTestSummary.chat.clientRttMs}ms
+                RTT: {delayTestSummary.chat.clientRttMs}ms
               </div>
               <div className="text-[10px] text-slate-400 truncate">
-                Req: {delayTestSummary.chat.requestId || 'N/A'} · Reply: &quot;
+                Status: {delayTestSummary.chat.status} · Reply: &quot;
                 {delayTestSummary.chat.reply}&quot;
               </div>
             </div>
@@ -609,105 +695,254 @@ export const AiAssistantWindow: React.FC<AiAssistantWindowProps> = ({
         </div>
       )}
 
-      {/* Real HTTP Error Alert Banner (surfaces exact status, URL, raw response snippet) */}
+      {/* Real HTTP Error / CORS Diagnostic Alert Banner */}
       {activeError && (
-        <div className="p-3.5 rounded-xl border border-rose-500/40 bg-rose-500/10 text-rose-800 dark:text-rose-200 text-xs space-y-1.5">
+        <div
+          className={`p-3.5 rounded-xl border text-xs space-y-2 ${
+            activeError.isCorsError
+              ? 'border-amber-500/50 bg-amber-500/10 text-amber-900 dark:text-amber-200'
+              : 'border-rose-500/40 bg-rose-500/10 text-rose-800 dark:text-rose-200'
+          }`}
+        >
           <div className="flex items-start justify-between gap-2">
-            <div className="flex items-start gap-2">
-              <AlertCircle className="w-4 h-4 text-rose-500 shrink-0 mt-0.5" />
-              <div>
-                <span className="font-bold">
-                  {activeError.status === 429
-                    ? t.aiWindow.quotaReachedAlert
+            <div className="flex items-start gap-2.5">
+              {activeError.isCorsError ? (
+                <ShieldAlert className="w-5 h-5 text-amber-500 shrink-0 mt-0.5" />
+              ) : (
+                <AlertCircle className="w-5 h-5 text-rose-500 shrink-0 mt-0.5" />
+              )}
+              <div className="space-y-1">
+                <span className="font-bold text-sm">
+                  {activeError.isCorsError
+                    ? t.aiWindow.corsDiagnosticTitle
                     : `HTTP ${activeError.status}: ${activeError.message}`}
                 </span>
-                {activeError.url && (
-                  <p className="font-mono-tabular text-[11px] text-rose-600 dark:text-rose-300 mt-0.5 break-all">
-                    URL: {activeError.url}
-                  </p>
+
+                {activeError.isCorsError ? (
+                  <div className="space-y-1.5 pt-1 text-slate-800 dark:text-slate-200">
+                    <p className="leading-relaxed">{t.aiWindow.corsDiagnosticDesc}</p>
+                    <ul className="list-disc ps-5 space-y-1 text-[11px]">
+                      <li>{t.aiWindow.corsSolution1}</li>
+                      <li>{t.aiWindow.corsSolution2}</li>
+                    </ul>
+                    <div className="pt-2 flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleQuickSwitchToWorkerProxy}
+                        className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-amber-500 hover:bg-amber-400 text-slate-950 transition-colors cursor-pointer flex items-center gap-1.5"
+                      >
+                        <ArrowRightLeft className="w-3.5 h-3.5" />
+                        <span>
+                          {lang === 'fa'
+                            ? 'تغییر فوری به حالت Worker Proxy'
+                            : 'Switch to Worker Proxy Mode'}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSettingsOpen(true)}
+                        className="px-3 py-1.5 rounded-lg text-xs font-semibold border border-amber-500/50 hover:bg-amber-500/20 transition-colors cursor-pointer"
+                      >
+                        {lang === 'fa' ? 'باز کردن تنظیمات' : 'Open Settings'}
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    {activeError.url && (
+                      <p className="font-mono-tabular text-[11px] text-rose-600 dark:text-rose-300 break-all">
+                        URL: {activeError.url}
+                      </p>
+                    )}
+                    {activeError.rawResponse && (
+                      <pre className="font-mono-tabular text-[10px] bg-rose-950/10 dark:bg-rose-950/40 p-2 rounded mt-1 overflow-x-auto max-h-28">
+                        {activeError.rawResponse}
+                      </pre>
+                    )}
+                    <p className="text-[11px] text-rose-600 dark:text-rose-400">
+                      {lang === 'fa'
+                        ? 'متن پیش‌نویس شما در کادر پیام محفوظ مانده است و پاک نشده است.'
+                        : 'Your draft prompt has been preserved in the input box for re-submission.'}
+                    </p>
+                  </>
                 )}
-                {activeError.rawResponse && (
-                  <pre className="font-mono-tabular text-[10px] bg-rose-950/10 dark:bg-rose-950/40 p-1.5 rounded mt-1 overflow-x-auto max-h-24">
-                    {activeError.rawResponse}
-                  </pre>
-                )}
-                <p className="text-[11px] text-rose-600 dark:text-rose-400 mt-1">
-                  {lang === 'fa'
-                    ? 'متن پیش‌نویس شما در کادر پیام محفوظ مانده است و پاک نشده است.'
-                    : 'Your draft prompt has been preserved in the input box for re-submission.'}
-                </p>
               </div>
             </div>
             <button
               type="button"
               onClick={() => setActiveError(null)}
-              className="text-rose-500 hover:text-rose-700 dark:hover:text-rose-100 p-1 cursor-pointer"
+              className="text-slate-500 hover:text-slate-800 dark:hover:text-slate-100 p-1 cursor-pointer"
             >
-              <X className="w-3.5 h-3.5" />
+              <X className="w-4 h-4" />
             </button>
           </div>
         </div>
       )}
 
-      {/* Settings & Persistent Request Logs Panel */}
+      {/* Connection Settings & Persistent Request Logs Panel */}
       {settingsOpen && (
         <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/90 space-y-4">
-          {/* Section 1: Endpoint Settings */}
-          <form onSubmit={handleSaveAndConnect} className="space-y-3">
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  {t.aiWindow.workerBaseUrlLabel}
-                </label>
-                <input
-                  type="url"
-                  dir="ltr"
-                  value={inputUrl}
-                  onChange={(e) => setInputUrl(e.target.value)}
-                  placeholder={t.aiWindow.workerBaseUrlPlaceholder}
-                  className="w-full px-3 py-2 rounded-lg text-xs font-mono-tabular bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-cyan-500"
-                />
-                <p className="text-[10px] text-slate-400 mt-0.5">
-                  localStorage[&quot;cf_worker_base_url&quot;]
-                </p>
-              </div>
+          <form onSubmit={handleSaveAndTest} className="space-y-4">
+            {/* Mode Switcher */}
+            <div>
+              <label className="block text-xs font-bold text-slate-800 dark:text-slate-200 mb-1.5">
+                {t.aiWindow.connectionModeLabel}
+              </label>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setMode('rest_api')}
+                  className={`p-3 rounded-lg border text-start transition-colors cursor-pointer ${
+                    connectionMode === 'rest_api'
+                      ? 'border-amber-500 bg-amber-500/10 text-slate-900 dark:text-amber-200 ring-2 ring-amber-500/40'
+                      : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-xs">{t.aiWindow.modeRestApi}</span>
+                    {connectionMode === 'rest_api' && <Check className="w-4 h-4 text-amber-500" />}
+                  </div>
+                  <p className="text-[10px] text-slate-400 mt-1">
+                    https://api.cloudflare.com/client/v4/accounts/&#123;id&#125;/ai/run/&#123;model&#125;
+                  </p>
+                </button>
 
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  {t.aiWindow.bearerTokenLabel}
-                </label>
-                <input
-                  type="password"
-                  dir="ltr"
-                  value={inputToken}
-                  onChange={(e) => setInputToken(e.target.value)}
-                  placeholder={t.aiWindow.bearerTokenPlaceholder}
-                  className="w-full px-3 py-2 rounded-lg text-xs font-mono-tabular bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-cyan-500"
-                />
-                <p className="text-[10px] text-slate-400 mt-0.5">
-                  localStorage[&quot;cf_worker_bearer_token&quot;]
-                </p>
+                <button
+                  type="button"
+                  onClick={() => setMode('worker_proxy')}
+                  className={`p-3 rounded-lg border text-start transition-colors cursor-pointer ${
+                    connectionMode === 'worker_proxy'
+                      ? 'border-cyan-500 bg-cyan-500/10 text-slate-900 dark:text-cyan-200 ring-2 ring-cyan-500/40'
+                      : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-xs">{t.aiWindow.modeWorkerProxy}</span>
+                    {connectionMode === 'worker_proxy' && <Check className="w-4 h-4 text-cyan-500" />}
+                  </div>
+                  <p className="text-[10px] text-slate-400 mt-1">
+                    GET /api/ping · GET /api/models · POST /api/chat
+                  </p>
+                </button>
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-200 dark:border-slate-800">
+            {/* Mode A Fields: Direct Cloudflare REST API */}
+            {connectionMode === 'rest_api' ? (
+              <div className="space-y-3 p-3.5 rounded-lg bg-white dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      {t.aiWindow.accountIdLabel}
+                    </label>
+                    <input
+                      type="text"
+                      dir="ltr"
+                      value={accountId}
+                      onChange={(e) => setAccId(e.target.value)}
+                      placeholder={t.aiWindow.accountIdPlaceholder}
+                      className="w-full px-3 py-2 rounded-lg text-xs font-mono-tabular bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-amber-500"
+                    />
+                    <p className="text-[10px] text-slate-400 mt-0.5">
+                      localStorage[&quot;cf_account_id&quot;]
+                    </p>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      {t.aiWindow.apiTokenLabel}
+                    </label>
+                    <input
+                      type="password"
+                      dir="ltr"
+                      value={apiToken}
+                      onChange={(e) => setToken(e.target.value)}
+                      placeholder={t.aiWindow.apiTokenPlaceholder}
+                      className="w-full px-3 py-2 rounded-lg text-xs font-mono-tabular bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-amber-500"
+                    />
+                    <p className="text-[10px] text-slate-400 mt-0.5">
+                      localStorage[&quot;cf_api_token&quot;] (no duplicate Bearer)
+                    </p>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    {t.aiWindow.corsPrefixLabel}
+                  </label>
+                  <input
+                    type="url"
+                    dir="ltr"
+                    value={corsProxyPrefix}
+                    onChange={(e) => setCorsPrefix(e.target.value)}
+                    placeholder={t.aiWindow.corsPrefixPlaceholder}
+                    className="w-full px-3 py-2 rounded-lg text-xs font-mono-tabular bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-amber-500"
+                  />
+                  <p className="text-[10px] text-slate-400 mt-0.5">
+                    localStorage[&quot;cf_cors_proxy_prefix&quot;] (optional relay if browser blocks direct api.cloudflare.com)
+                  </p>
+                </div>
+              </div>
+            ) : (
+              /* Mode B Fields: Cloudflare Worker Proxy */
+              <div className="space-y-3 p-3.5 rounded-lg bg-white dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      {t.aiWindow.workerBaseUrlLabel}
+                    </label>
+                    <input
+                      type="url"
+                      dir="ltr"
+                      value={workerBaseUrl}
+                      onChange={(e) => setWorkerUrl(e.target.value)}
+                      placeholder={t.aiWindow.workerBaseUrlPlaceholder}
+                      className="w-full px-3 py-2 rounded-lg text-xs font-mono-tabular bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-cyan-500"
+                    />
+                    <p className="text-[10px] text-slate-400 mt-0.5">
+                      localStorage[&quot;cf_worker_base_url&quot;]
+                    </p>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      {t.aiWindow.bearerTokenLabel}
+                    </label>
+                    <input
+                      type="password"
+                      dir="ltr"
+                      value={workerBearerToken}
+                      onChange={(e) => setWorkerToken(e.target.value)}
+                      placeholder={t.aiWindow.bearerTokenPlaceholder}
+                      className="w-full px-3 py-2 rounded-lg text-xs font-mono-tabular bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-cyan-500"
+                    />
+                    <p className="text-[10px] text-slate-400 mt-0.5">
+                      localStorage[&quot;cf_worker_bearer_token&quot;]
+                    </p>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Save & Test Connection Action Bar */}
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
               <div className="flex items-center gap-2">
                 <button
                   type="submit"
                   disabled={isConnecting}
-                  className="px-4 py-1.5 rounded-lg text-xs font-semibold bg-amber-500 hover:bg-amber-400 text-slate-950 transition-colors cursor-pointer disabled:opacity-50 flex items-center gap-1.5"
+                  className="px-4 py-2 rounded-lg text-xs font-semibold bg-amber-500 hover:bg-amber-400 text-slate-950 transition-colors cursor-pointer disabled:opacity-50 flex items-center gap-1.5"
                 >
                   {isConnecting ? (
                     <Activity className="w-3.5 h-3.5 animate-spin" />
                   ) : (
                     <Zap className="w-3.5 h-3.5" />
                   )}
-                  <span>{isConnecting ? t.aiWindow.savingAndConnecting : t.aiWindow.saveAndConnectBtn}</span>
+                  <span>{isConnecting ? t.aiWindow.savingAndTesting : t.aiWindow.saveAndTestBtn}</span>
                 </button>
 
                 {connectionStatus && (
                   <span
-                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium ${
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium ${
                       connectionStatus.success
                         ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30'
                         : 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/30'
@@ -727,13 +962,13 @@ export const AiAssistantWindow: React.FC<AiAssistantWindowProps> = ({
               </div>
 
               <div className="text-[11px] text-slate-400">
-                Auth stays strictly in Worker binding (<code className="text-cyan-400">env.AI</code>)
+                Mode: <span className="font-semibold text-amber-500">{connectionMode}</span>
               </div>
             </div>
           </form>
 
-          {/* Section 2: Persistent Request Logs Table */}
-          <div className="space-y-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+          {/* Section 2: Persistent Request Logs Table (localStorage["cf_request_logs"]) */}
+          <div className="space-y-2 pt-3 border-t border-slate-200 dark:border-slate-800">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <Database className="w-4 h-4 text-cyan-500" />
@@ -772,14 +1007,14 @@ export const AiAssistantWindow: React.FC<AiAssistantWindowProps> = ({
                 <thead className="bg-slate-100 dark:bg-slate-800/80 sticky top-0 text-slate-600 dark:text-slate-400 font-semibold border-b border-slate-200 dark:border-slate-700">
                   <tr>
                     <th className="p-2 text-start">Timestamp</th>
-                    <th className="p-2 text-start">Method & Path</th>
+                    <th className="p-2 text-start">Mode</th>
+                    <th className="p-2 text-start">Target URL / Path</th>
                     <th className="p-2 text-start">Model</th>
                     <th className="p-2 text-start">Status</th>
                     <th className="p-2 text-start">Client RTT</th>
-                    <th className="p-2 text-start">Worker Total</th>
-                    <th className="p-2 text-start">Workers AI</th>
+                    <th className="p-2 text-start">Server / AI</th>
                     <th className="p-2 text-start">Colo / ReqId</th>
-                    <th className="p-2 text-start">Details</th>
+                    <th className="p-2 text-start">Details / Error</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200 dark:divide-slate-800 font-mono-tabular">
@@ -793,15 +1028,27 @@ export const AiAssistantWindow: React.FC<AiAssistantWindowProps> = ({
                     logs.map((log) => {
                       const isOk = typeof log.status === 'number' && log.status >= 200 && log.status < 300;
                       const is429 = log.status === 429;
+                      const isCors = log.status === 'CORS_OR_NETWORK_ERROR';
                       return (
                         <tr key={log.id} className="hover:bg-slate-100/50 dark:hover:bg-slate-800/40">
                           <td className="p-2 whitespace-nowrap text-slate-500">
                             {log.timestamp.slice(11, 19)}
                           </td>
-                          <td className="p-2 whitespace-nowrap font-semibold text-slate-800 dark:text-slate-200">
+                          <td className="p-2 whitespace-nowrap">
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase ${
+                                log.mode === 'rest_api'
+                                  ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                                  : 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300'
+                              }`}
+                            >
+                              {log.mode}
+                            </span>
+                          </td>
+                          <td className="p-2 whitespace-nowrap font-semibold text-slate-800 dark:text-slate-200 max-w-[160px] truncate" title={log.url}>
                             {log.method} {log.path}
                           </td>
-                          <td className="p-2 whitespace-nowrap text-slate-600 dark:text-slate-400 max-w-[120px] truncate">
+                          <td className="p-2 whitespace-nowrap text-slate-600 dark:text-slate-400 max-w-[120px] truncate" title={log.model}>
                             {log.model}
                           </td>
                           <td className="p-2 whitespace-nowrap">
@@ -811,7 +1058,9 @@ export const AiAssistantWindow: React.FC<AiAssistantWindowProps> = ({
                                   ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
                                   : is429
                                     ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
-                                    : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                                    : isCors
+                                      ? 'bg-amber-600/20 text-amber-800 dark:text-amber-300'
+                                      : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
                               }`}
                             >
                               {log.status}
@@ -821,15 +1070,16 @@ export const AiAssistantWindow: React.FC<AiAssistantWindowProps> = ({
                             {log.clientRttMs}ms
                           </td>
                           <td className="p-2 whitespace-nowrap text-slate-500">
-                            {log.totalWorkerMs ? `${log.totalWorkerMs}ms` : '-'}
-                          </td>
-                          <td className="p-2 whitespace-nowrap text-slate-500">
-                            {log.upstreamMs ? `${log.upstreamMs}ms` : '-'}
+                            {log.totalWorkerMs
+                              ? `${log.totalWorkerMs}ms`
+                              : log.upstreamMs
+                                ? `${log.upstreamMs}ms`
+                                : '-'}
                           </td>
                           <td className="p-2 whitespace-nowrap text-slate-500 max-w-[100px] truncate">
                             {log.colo || '-'}{log.requestId ? ` · ${log.requestId}` : ''}
                           </td>
-                          <td className="p-2 max-w-[180px] truncate text-slate-500" title={log.error || log.url}>
+                          <td className="p-2 max-w-[200px] truncate text-slate-500" title={log.error || log.url}>
                             {log.error ? (
                               <span className="text-rose-500 font-sans">{log.error}</span>
                             ) : (
@@ -867,7 +1117,7 @@ export const AiAssistantWindow: React.FC<AiAssistantWindowProps> = ({
         </div>
       </div>
 
-      {/* Conversation Feed with dir="auto" (Zero Mock: Every response comes from live POST /api/chat) */}
+      {/* Conversation Feed with dir="auto" (Zero Mock: Real Network Replies Only) */}
       <div className="flex-1 min-h-[260px] overflow-y-auto space-y-3 pr-1">
         {messages.length === 0 ? (
           <div className="h-full flex flex-col items-center justify-center p-8 text-center border border-dashed border-slate-300 dark:border-slate-800 rounded-xl">
@@ -895,16 +1145,17 @@ export const AiAssistantWindow: React.FC<AiAssistantWindowProps> = ({
                         ? 'درخواست اپراتور دیسپچ'
                         : 'Operator Dispatch Request'
                       : lang === 'fa'
-                        ? 'تحلیلگر هوشمند TMCO (ورکر کلودفلر)'
-                        : 'TMCO Telemetry Intelligence (Cloudflare Worker)'}
+                        ? `تحلیلگر هوشمند TMCO (${msg.mode === 'rest_api' ? 'Cloudflare REST API' : 'Cloudflare Worker'})`
+                        : `TMCO Intelligence (${msg.mode === 'rest_api' ? 'Cloudflare REST API' : 'Cloudflare Worker'})`}
                   </span>
                   <span aria-hidden="true">·</span>
                   <span className="font-mono-tabular">{msg.timestamp}</span>
-                  {msg.role === 'assistant' && msg.colo && (
+                  {msg.role === 'assistant' && msg.clientRttMs !== undefined && (
                     <>
                       <span aria-hidden="true">·</span>
                       <span className="font-mono-tabular text-[11px] text-cyan-600 dark:text-cyan-400 font-medium">
-                        Colo: {msg.colo} · {msg.clientRttMs}ms
+                        RTT: {msg.clientRttMs}ms
+                        {msg.colo ? ` (${msg.colo})` : ''}
                       </span>
                     </>
                   )}
@@ -941,7 +1192,7 @@ export const AiAssistantWindow: React.FC<AiAssistantWindowProps> = ({
                 )}
               </div>
 
-              {/* Message Content formatted with Markdown rendering */}
+              {/* Message Content rendered with markdown */}
               <div
                 dir="auto"
                 className="text-xs sm:text-sm leading-relaxed text-slate-800 dark:text-slate-200 space-y-1.5"
@@ -1000,7 +1251,8 @@ export const AiAssistantWindow: React.FC<AiAssistantWindowProps> = ({
               {/* Telemetry Footer on Assistant Reply */}
               {msg.role === 'assistant' && (msg.clientRttMs || msg.requestId) && (
                 <div className="flex flex-wrap items-center gap-3 pt-2 mt-3 border-t border-slate-100 dark:border-slate-800 text-[10px] font-mono-tabular text-slate-400">
-                  {msg.clientRttMs && <span>Client RTT: {msg.clientRttMs}ms</span>}
+                  {msg.mode && <span className="uppercase text-amber-500 font-bold">{msg.mode}</span>}
+                  {msg.clientRttMs !== undefined && <span>Client RTT: {msg.clientRttMs}ms</span>}
                   {msg.totalWorkerMs && <span>Worker Total: {msg.totalWorkerMs}ms</span>}
                   {msg.upstreamMs && <span>Workers AI: {msg.upstreamMs}ms</span>}
                   {msg.colo && <span>Colo: {msg.colo}</span>}

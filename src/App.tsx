@@ -43,7 +43,15 @@ import {
   WindowId,
 } from './types/logistics';
 import { DispatchRecommendation } from './utils/dispatchEngine';
-import { getWorkerBaseUrl, getWorkerBearerToken } from './services/cloudflareWorkerApi';
+import {
+  getCfConnectionMode,
+  getCfAccountId,
+  getCfApiToken,
+  getWorkerBaseUrl,
+  getWorkerBearerToken,
+  getCfSelectedModel,
+  getCfCorsProxyPrefix,
+} from './services/cloudflareWorkerApi';
 import { StartupPreloader } from './components/StartupPreloader';
 import { TelemetryStripBar } from './components/TelemetryStripBar';
 import { TmcoEmblem } from './components/TmcoEmblem';
@@ -92,9 +100,13 @@ export default function App() {
     const today = new Date().toISOString().slice(0, 10);
     const currentMonth = today.slice(0, 7);
     return {
+      connectionMode: getCfConnectionMode(),
+      accountId: getCfAccountId(),
+      apiToken: getCfApiToken(),
       workerBaseUrl: getWorkerBaseUrl(),
       bearerToken: getWorkerBearerToken(),
-      selectedModel: '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
+      selectedModel: getCfSelectedModel(),
+      corsProxyPrefix: getCfCorsProxyPrefix(),
       monthlyUsage: {
         used: 0,
         limit: 200,
