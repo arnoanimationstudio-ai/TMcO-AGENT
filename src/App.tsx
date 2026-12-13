@@ -43,6 +43,7 @@ import {
   WindowId,
 } from './types/logistics';
 import { DispatchRecommendation } from './utils/dispatchEngine';
+import { getWorkerBaseUrl, getWorkerBearerToken } from './services/cloudflareWorkerApi';
 import { StartupPreloader } from './components/StartupPreloader';
 import { TelemetryStripBar } from './components/TelemetryStripBar';
 import { TmcoEmblem } from './components/TmcoEmblem';
@@ -89,34 +90,18 @@ export default function App() {
 
   const [cfConfig, setCfConfig] = useState<CloudflareConfig>(() => {
     const today = new Date().toISOString().slice(0, 10);
-    const defaultConfig: CloudflareConfig = {
-      mode: 'worker_proxy',
-      endpointUrl: '',
-      bearerToken: '',
-      accountId: '',
-      apiToken: '',
-      corsProxyPrefix: '',
+    const currentMonth = today.slice(0, 7);
+    return {
+      workerBaseUrl: getWorkerBaseUrl(),
+      bearerToken: getWorkerBearerToken(),
       selectedModel: '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
-      simulatedMode: true,
-      neuronUsageToday: 1850,
-      lastUsageResetDate: today,
+      monthlyUsage: {
+        used: 0,
+        limit: 200,
+        month: currentMonth,
+      },
+      quotaReached: false,
     };
-    try {
-      const saved = localStorage.getItem('tmco_cf_config');
-      if (saved) {
-        const parsed = JSON.parse(saved) as Partial<CloudflareConfig>;
-        const usage = parsed.lastUsageResetDate === today ? (parsed.neuronUsageToday ?? 1850) : 0;
-        return {
-          ...defaultConfig,
-          ...parsed,
-          neuronUsageToday: usage,
-          lastUsageResetDate: today,
-        };
-      }
-    } catch {
-      // Ignore storage error
-    }
-    return defaultConfig;
   });
 
   // Sync HTML dir/lang & dark class

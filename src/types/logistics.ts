@@ -202,20 +202,19 @@ export type CloudflareFreeModel =
   | '@cf/google/gemma-3-12b-it'
   | '@cf/mistral/mistral-7b-instruct-v0.1';
 
+export interface WorkerMonthlyUsage {
+  used: number;
+  limit: number;
+  month: string;
+}
+
 export interface CloudflareConfig {
-  mode: CloudflareConnectionMode;
-  // Mode A: Worker Proxy
-  endpointUrl: string;
-  bearerToken: string;
-  // Mode B: Direct REST API
-  accountId: string;
-  apiToken: string;
-  corsProxyPrefix: string;
-  // General
-  selectedModel: CloudflareFreeModel;
-  simulatedMode: boolean;
-  neuronUsageToday: number;
-  lastUsageResetDate: string;
+  // Worker endpoint architecture (strictly zero client-side Cloudflare secrets or account IDs)
+  workerBaseUrl: string;
+  bearerToken?: string;
+  selectedModel: string;
+  monthlyUsage: WorkerMonthlyUsage;
+  quotaReached: boolean;
 }
 
 export interface AiChatMessage {
@@ -223,7 +222,12 @@ export interface AiChatMessage {
   role: 'user' | 'assistant';
   timestamp: string;
   content: string;
-  source: 'simulated' | 'cloudflare';
+  source: 'cloudflare';
+  requestId?: string;
+  clientRttMs?: number;
+  totalWorkerMs?: number | null;
+  upstreamMs?: number | null;
+  colo?: string | null;
 }
 
 export interface RbacPermissionRow {

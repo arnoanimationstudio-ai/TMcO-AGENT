@@ -93,7 +93,7 @@ export function estimateNeuronUsage(model: CloudflareFreeModel, promptLength: nu
 export function serializeTelemetrySystemPrompt(
   ctx: LiveTelemetryContext,
   lang: Language,
-  modelId: CloudflareFreeModel
+  modelId: string
 ): string {
   const fleet = computeFleetStats(ctx.vehicles);
   const drivers = computeDriverStats(ctx.drivers);
@@ -208,7 +208,7 @@ export function generateSimulatedAiReport(
   prompt: string,
   lang: Language,
   ctx: LiveTelemetryContext,
-  modelId: CloudflareFreeModel = '@cf/meta/llama-3.3-70b-instruct-fp8-fast'
+  modelId: string = '@cf/meta/llama-3.3-70b-instruct-fp8-fast'
 ): string {
   const fleet = computeFleetStats(ctx.vehicles);
   const drivers = computeDriverStats(ctx.drivers);
